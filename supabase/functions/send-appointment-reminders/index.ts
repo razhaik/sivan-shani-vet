@@ -1,6 +1,7 @@
 import "../_shared/cors.ts";
 import { createSuperdevClient } from "../_shared/superdev-compat.ts";
 import { cleanReminderEmail } from "../_shared/clean-email.ts";
+import { CalendarReviewRequired, createCalendarRuntime, syncAppointmentCalendar } from "../_shared/calendar-sync.helper.ts";
 
 
 const superdev = createSuperdevClient({ appId: (Deno.env.get("SUPERDEV_APP_ID") ?? "sivan-shani-vet") });
@@ -12,6 +13,8 @@ const CATCH_UP_MS = 6 * HOUR_MS;
 const MAX_APPOINTMENTS = 250;
 const DEFAULT_CLINIC_NAME = "ד״ר סיון שני – מרפאה וטרינרית";
 const SITE_URL = "https://sivanshanivet.com";
+// Each run also adds a few confirmed upcoming appointments that never reached Google Calendar.
+const CALENDAR_RETRY_PER_RUN = 10;
 
 // The renderer above keeps customer email actions inside the reminder workflow.
 function validManagementToken(value: unknown): value is string {
@@ -199,7 +202,9 @@ async function sendReminderEmail(appointment: AppointmentRecord, settings: Setti
   if (result && typeof result === "object" && (("error" in result && result.error) || ("success" in result && result.success === false))) throw new Error("Email service reported an error");
 }
 
-async function processReminder(appointment: AppointmentRecord, settings: Settings, kind: ReminderKind, start: Date, now: Date, twilio: TwilioConfig | null): Promise<void> {
+type RunStats = { sent: number; failed: number; noEmail: number };
+
+async function processReminder(appointment: AppointmentRecord, settings: Settings, kind: ReminderKind, start: Date, now: Date, twilio: TwilioConfig | null, stats: RunStats): Promise<void> {
   const copy = reminderCopy(settings, kind);
   if (appointment[copy.marker] || now.getTime() < start.getTime() - copy.hours * HOUR_MS || now.getTime() >= start.getTime() || now.getTime() - (start.getTime() - copy.hours * HOUR_MS) > CATCH_UP_MS) return;
 
@@ -207,8 +212,10 @@ async function processReminder(appointment: AppointmentRecord, settings: Setting
   if (settings.enable_email_reminders !== false) {
     const email = validEmail(appointment.email);
     if (email) {
-      try { await sendReminderEmail(appointment, settings, copy, email, kind); delivered = true; console.log(`[Reminders] ${kind} email sent for appointment ${appointment.id}`); }
-      catch (error) { console.error(`[Reminders] ${kind} email failed for appointment ${appointment.id}:`, safeError(error)); }
+      try { await sendReminderEmail(appointment, settings, copy, email, kind); delivered = true; stats.sent++; console.log(`[Reminders] ${kind} email sent for appointment ${appointment.id}`); }
+      catch (error) { stats.failed++; console.error(`[Reminders] ${kind} email failed for appointment ${appointment.id}:`, safeError(error)); }
+    } else {
+      stats.noEmail++;
     }
   }
 
@@ -228,12 +235,12 @@ async function processReminder(appointment: AppointmentRecord, settings: Setting
   }
 }
 
-async function processAppointment(appointment: AppointmentRecord, settings: Settings, now: Date, twilio: TwilioConfig | null): Promise<void> {
+async function processAppointment(appointment: AppointmentRecord, settings: Settings, now: Date, twilio: TwilioConfig | null, stats: RunStats): Promise<void> {
   if (!appointment?.id || appointment.status !== "confirmed") return;
   const start = localIsraelToInstant(appointment.date, appointment.start_time);
   if (!start) { console.warn(`[Reminders] skipped malformed appointment ${appointment.id}`); return; }
   if (start.getTime() <= now.getTime()) return;
-  for (const kind of ["day", "hour"] as ReminderKind[]) await processReminder(appointment, settings, kind, start, now, twilio);
+  for (const kind of ["day", "hour"] as ReminderKind[]) await processReminder(appointment, settings, kind, start, now, twilio, stats);
 }
 
 async function runReminderJob(): Promise<void> {
@@ -260,11 +267,51 @@ async function runReminderJob(): Promise<void> {
   const now = new Date();
   const twilio = settings.enable_sms_reminders === true ? readTwilioConfig() : null;
   let scanned = 0;
-  for (const appointment of Array.isArray(appointments) ? appointments : []) {
-    try { await processAppointment(appointment, settings, now, twilio); scanned++; }
+  const stats: RunStats = { sent: 0, failed: 0, noEmail: 0 };
+  const list = Array.isArray(appointments) ? appointments : [];
+  for (const appointment of list) {
+    try { await processAppointment(appointment, settings, now, twilio, stats); scanned++; }
     catch (error) { console.error(`[Reminders] appointment ${appointment?.id || "unknown"} failed:`, safeError(error)); }
   }
-  console.log(`[Reminders] run complete, scanned ${scanned} confirmed appointments`);
+  console.log(`[Reminders] run complete, scanned ${scanned} confirmed appointments, sent ${stats.sent}, failed ${stats.failed}, due without email ${stats.noEmail}`);
+
+  await retryMissingCalendarEvents(list, serviceKey, now);
+}
+
+/**
+ * Approving or editing an appointment adds it to Google Calendar from the dashboard, in the
+ * browser. When that call fails or times out (for example on a weak phone connection) nothing
+ * tried again, so the appointment never reached the calendar. Every scheduled run now adds a
+ * few confirmed upcoming appointments that still have no linked Google event. The sync is
+ * idempotent: it links an existing event instead of creating a second one.
+ */
+async function retryMissingCalendarEvents(appointments: AppointmentRecord[], serviceKey: string, now: Date): Promise<void> {
+  const missing = appointments.filter((appointment) => {
+    if (!appointment?.id || appointment.status !== "confirmed" || String(appointment.google_event_id ?? "").trim()) return false;
+    const start = localIsraelToInstant(appointment.date, appointment.start_time);
+    return Boolean(start && start.getTime() > now.getTime());
+  });
+  if (!missing.length) return;
+
+  let runtime: Awaited<ReturnType<typeof createCalendarRuntime>>;
+  try {
+    runtime = await createCalendarRuntime(new Request("http://internal/calendar-retry", { headers: { "X-Superdev-Internal-Key": serviceKey } }));
+  } catch (error) {
+    console.error("[Reminders] calendar retry unavailable:", safeError(error));
+    return;
+  }
+
+  let added = 0, review = 0, failed = 0;
+  for (const appointment of missing.slice(0, CALENDAR_RETRY_PER_RUN)) {
+    try {
+      const result = await syncAppointmentCalendar(runtime, String(appointment.id));
+      if (result.kind !== "skipped") added++;
+    } catch (error) {
+      if (error instanceof CalendarReviewRequired) review++;
+      else { failed++; console.error(`[Reminders] calendar retry failed for appointment ${appointment.id}:`, safeError(error)); }
+    }
+  }
+  console.log(`[Reminders] calendar retry: ${missing.length} upcoming without an event, added ${added}, needs review ${review}, failed ${failed}`);
 }
 
 // Supabase does not run Deno.cron, so a pg_cron job POSTs here every 5 minutes.
