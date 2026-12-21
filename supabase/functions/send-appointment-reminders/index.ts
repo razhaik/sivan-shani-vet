@@ -10,6 +10,8 @@ const Appointment = superdev.entities.Appointment;
 const TIME_ZONE = "Asia/Jerusalem";
 const HOUR_MS = 60 * 60 * 1000;
 const CATCH_UP_MS = 6 * HOUR_MS;
+// Latest point before the appointment at which a late day-before reminder still goes out.
+const DAY_REMINDER_LATEST_MS = 2 * HOUR_MS;
 const MAX_APPOINTMENTS = 250;
 const DEFAULT_CLINIC_NAME = "ד״ר סיון שני – מרפאה וטרינרית";
 const SITE_URL = "https://sivanshanivet.com";
@@ -206,7 +208,18 @@ type RunStats = { sent: number; failed: number; noEmail: number };
 
 async function processReminder(appointment: AppointmentRecord, settings: Settings, kind: ReminderKind, start: Date, now: Date, twilio: TwilioConfig | null, stats: RunStats): Promise<void> {
   const copy = reminderCopy(settings, kind);
-  if (appointment[copy.marker] || now.getTime() < start.getTime() - copy.hours * HOUR_MS || now.getTime() >= start.getTime() || now.getTime() - (start.getTime() - copy.hours * HOUR_MS) > CATCH_UP_MS) return;
+  const windowOpens = start.getTime() - copy.hours * HOUR_MS;
+  if (appointment[copy.marker] || now.getTime() < windowOpens || now.getTime() >= start.getTime()) return;
+  if (kind === "day") {
+    // A booking made less than a day ahead already got its confirmation email; the hour-before
+    // reminder is enough. Otherwise the day-before reminder may go out late (approved late, or a
+    // failed send retried) as long as it is still well ahead of the appointment.
+    const created = Date.parse(String(appointment.created_at ?? ""));
+    if (Number.isFinite(created) && created > windowOpens) return;
+    if (start.getTime() - now.getTime() < DAY_REMINDER_LATEST_MS) return;
+  } else if (now.getTime() - windowOpens > CATCH_UP_MS) {
+    return;
+  }
 
   let delivered = false;
   if (settings.enable_email_reminders !== false) {
